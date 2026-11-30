@@ -1,6 +1,6 @@
 import {orderedClientTransport} from './ordered-client-transport.js';
 import {createHash} from 'node:crypto';
-import {mcpCallContext,type McpCallContext} from './mcp-call-context.js';
+import {mcpCallContext,type InteractiveCallContext} from './mcp-call-context.js';
 import {CreateMessageRequestSchema,ElicitRequestSchema,ListRootsRequestSchema,ToolListChangedNotificationSchema,ResourceListChangedNotificationSchema,PromptListChangedNotificationSchema} from '@modelcontextprotocol/sdk/types.js';
 import {collectPages,type UpstreamAdapter,type UpstreamCallOptions} from './upstream-adapter.js';
 import {upstreamOAuthProvider} from './upstream-oauth.js';
@@ -76,7 +76,7 @@ export class ConfiguredUpstream implements UpstreamAdapter {
   #lastError: string|null=null;
   readonly definition: ReturnType<typeof validate>;
   readonly id: string;
-  constructor(def: unknown,private readonly interaction?:McpCallContext){this.definition=validate(def);this.id=this.definition.id;}
+  constructor(def: unknown,private readonly interaction?:InteractiveCallContext){this.definition=validate(def);this.id=this.definition.id;}
   async cacheIdentity(){const def=this.definition;const state=def.transport!=='stdio'&&def.auth?await readFile(def.auth.stateFile,'utf8'):JSON.stringify(def);return createHash('sha256').update(state).digest('hex');}
   get discoveredCatalog(){return structuredClone(this.#catalog);}
   get upstreamCatalog(){const allowed=new Set(this.definition.allowTools);return structuredClone(this.#catalog.filter(t=>allowed.has(t.name)));}
@@ -169,7 +169,7 @@ export class ConfiguredUpstream implements UpstreamAdapter {
   async forwardWorkspaceInvocation(invocation: ToolInvocation,options?:UpstreamCallOptions):Promise<import('./contracts.js').CallToolResult>{
     const context=mcpCallContext.getStore();
     if(this.#closed)invalid('UPSTREAM_CLOSED');
-    if(context&&!this.interaction&&(context.capabilities.sampling||context.capabilities.elicitation||context.capabilities.roots)){
+    if(context?.capabilities&&!this.interaction&&(context.capabilities.sampling||context.capabilities.elicitation||context.capabilities.roots)){
       let session=this.#sessions.get(context.sessionId);
       if(!session){if(this.#sessions.size>=64)invalid('UPSTREAM_SESSION_LIMIT');session=new ConfiguredUpstream(this.definition,context);this.#sessions.set(context.sessionId,session);}
       await session.connect();return session.forwardWorkspaceInvocation(invocation,options);

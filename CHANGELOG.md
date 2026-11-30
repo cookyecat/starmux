@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.20.0 - 2026-11-30
+
+- Accept MCP `2026-07-28` discovery and stateless tool calls on `/mcp` alongside existing session-based clients. Both protocols use the same authentication, tool grants and workspace permissions.
+
 ## 0.19.0 - 2026-11-19
 
 - Grant individual upstream tools in host Read-only mode from the Web console. Revoke them for connected clients while unrelated configuration changes remain pending.

@@ -3,7 +3,11 @@ import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {ListToolsRequestSchema,CallToolRequestSchema,ListResourcesRequestSchema,ListResourceTemplatesRequestSchema,ReadResourceRequestSchema,ListPromptsRequestSchema,GetPromptRequestSchema} from '@modelcontextprotocol/sdk/types.js';
 const marker=process.argv[2]??'first';
 const server=new Server({name:'gateway-upgrade-fixture',version:'1'},{capabilities:{tools:{},resources:{},prompts:{}}});
-server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:['echo','wait','ask','progress'].map(name=>({name,inputSchema:{type:'object'},...(name==='echo'?{_meta:{ui:{resourceUri:'ui://fixture/app.html'}}}:{})}))}));
+const echoSchema={type:'object',properties:{
+ text:{type:'string','x-mcp-header':'Text'},
+ options:{type:'object',properties:{'x-mcp-header':{type:'string','x-mcp-header':'Option'}},default:{'x-mcp-header':'argument data'}}
+}};
+server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:['echo','wait','ask','progress'].map(name=>({name,inputSchema:name==='echo'?echoSchema:{type:'object'},...(name==='echo'?{_meta:{ui:{resourceUri:'ui://fixture/app.html'}}}:{})}))}));
 server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
  const {name,arguments:args={}}=request.params;
  if(name==='wait')await new Promise((resolve,reject)=>{const timer=setTimeout(resolve,args.delay??120);extra.signal.addEventListener('abort',()=>{clearTimeout(timer);reject(Error('cancelled'));},{once:true});});

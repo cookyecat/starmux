@@ -41,6 +41,7 @@ DerivedData/
 
 # Local internal working material
 /.internal/
+/.external/
 AGENTS.md
 
 # Browser visual verification artifacts

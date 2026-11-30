@@ -8,12 +8,16 @@ import {readTrusted} from './instance-store.js';
 import {styleLegacyDashboard} from './dashboard-ui.js';
 import {resourceMetadata,metadataUrl,oauthChallenge,OAuthError} from './oauth-resource.js';
 import {randomUUID} from 'node:crypto';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {classifyInboundRequest,createMcpHandler} from '@modelcontextprotocol/server';
+import {toNodeHandler,type NodeIncomingMessageLike} from '@modelcontextprotocol/node';
+import {createModernDesktopCommanderBridge} from './modern-desktop-commander-bridge.js';
 import {createAccessControl} from './access-control.js';
 import {accessPage,accessPost,accessHeaders} from './access-dashboard.js';
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 // SDK 1.32.1 transport callback optionality predates exactOptionalPropertyTypes.
 // The transport satisfies the runtime interface; keep the compatibility cast local.
-import type { AuditSink } from "./contracts.js";
+import type { AuditSink,RequestContext } from "./contracts.js";
 import { isSafeInteger } from "./validation.js";
 // Explicit project-root Desktop Commander MCP endpoint. Client routes may be
 // exposed via LAN/proxy; owner routes always retain loopback and local Host checks.
@@ -23,7 +27,7 @@ import { createAuthorizedWorkspacePolicy } from "./authorized-workspace-roots.js
 import { bootstrapConfiguredUpstreams } from "./configured-mcp-upstreams.js";
 import { probeCurrentDirectoryAccess } from "./current-permission-probe.js";
 import { applyDenyPost,denyPageHeaders,renderDenyDashboard } from "./deny-dashboard.js";
-import { createDesktopCommanderBridge } from "./desktop-commander-facade.js";
+import { createDesktopCommanderBridge,type BridgeOptions } from "./desktop-commander-facade.js";
 import { createDenyRules } from "./explicit-deny-rules.js";
 import { LocalDesktopReadProbe } from "./local-desktop-read-probe.js";
 import { createManagedWorkspacePolicy } from "./managed-workspace-policy.js";
@@ -113,12 +117,21 @@ let http: import('node:http').Server|undefined;
 const bridges=new Set<import('@modelcontextprotocol/sdk/server/index.js').Server>();
 const sessions=new Map<string,{transport:StreamableHTTPServerTransport;gateway:import('@modelcontextprotocol/sdk/server/index.js').Server;identity:string;lastSeen:number;active:number}>();
 
+// The SDK constructs a fresh bridge per modern exchange. Its HTTP handler is
+// shared so shutdown and subscription limits apply to the whole instance.
+const modernExchange=new AsyncLocalStorage<{pinned:GatewaySnapshot;options:BridgeOptions}>();
+const modernHandler=createMcpHandler(()=>{
+  const {pinned,options}=modernExchange.getStore()!;
+  return createModernDesktopCommanderBridge(pinned.router,audit,options);
+},{legacy:'reject',maxSubscriptions:64,maxRequestBodySize:MCP_REQUEST_BODY_LIMIT});
+const handleModernRequest=toNodeHandler(modernHandler);
+
 async function close(){
   closingGateway=true;snapshot?.retire();
   const server=http;
   const stopped=server?.listening ? new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve())) : Promise.resolve();
   server?.closeAllConnections();
-  await Promise.allSettled([...bridges].map(bridge=>bridge.close()));
+  await Promise.allSettled([modernHandler.close(),...Array.from(bridges,bridge=>bridge.close())]);
   await Promise.allSettled([upstream.close(),...(configured?.upstreams??[]).map(child=>child.close())]);
   await programmableMiddleware?.close();
   await stopped;
@@ -197,6 +210,13 @@ const gitWorkflow=gitMode==="off"?null:createGitWorkflow({
   policy,upstream,writesEnabled:gitMode==="write"||gitMode==="push",
   pushEnabled:gitMode==="push"
 });
+function bridgeOptions(pinned:GatewaySnapshot,request:RequestContext,oauthScope?:string):BridgeOptions{
+  return {
+    getSnapshot:()=>{const selected=snapshot!;return {upstream:selected.router,router:selected.router,middleware:selected.middleware,release:selected.retain()};},
+    ...(pinned.middleware?{programmableMiddleware:pinned.middleware}:{}),upstreamTrace:callLog!.stage,observer:callLog!.observer,request,...(oauthScope?{oauthScope}:{}),workspacePolicy,upstreamRouter:pinned.router,
+    ...(activity?{verification}:{}),desktopReady:()=>upstream.ready,nativePassthrough:nativeAccessMode==='native',denyRules,globalReadOnly,permissionMode:globalPermissions?'global':'workspace',...(gitWorkflow?{gitWorkflow}:{})
+  };
+}
 http=createServer(async(req,res)=>{
   const denyRequest=(reason:'LOOPBACK_REQUIRED'|'HOST_NOT_ALLOWED')=>{
     audit({event:'HTTP_REQUEST_DENIED',reason});
@@ -380,7 +400,7 @@ http=createServer(async(req,res)=>{
   if(Number(req.headers["content-length"]||0)>MCP_REQUEST_BODY_LIMIT){
     res.writeHead(413).end("Request too large");return;
   }
-  let identity: import('./contracts.js').RequestContext['identity'];
+  let identity:RequestContext['identity'];
   try{identity=await access.authenticate(req.headers.authorization);}
   catch(error){
     const config=await access.oauthSettings().catch(()=>null);
@@ -398,11 +418,29 @@ http=createServer(async(req,res)=>{
   if(req.method==='POST'){
     // HTTP chunks may split a UTF-8 character; decode only after joining bytes.
     const chunks:Buffer[]=[];let bytes=0;
-    for await(const chunk of req){const data=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);bytes+=data.length;if(bytes>MCP_REQUEST_BODY_LIMIT){res.writeHead(413).end('Request too large');return;}chunks.push(data);}
-    try{parsedBody=JSON.parse(Buffer.concat(chunks,bytes).toString('utf8'));}catch{res.writeHead(400).end('Invalid JSON');return;}
+    try{
+      for await(const chunk of req){const data=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);bytes+=data.length;if(bytes>MCP_REQUEST_BODY_LIMIT){res.writeHead(413).end('Request too large');return;}chunks.push(data);}
+      parsedBody=JSON.parse(Buffer.concat(chunks,bytes).toString('utf8'));
+    }catch{if(!res.destroyed)res.writeHead(400).end('Invalid JSON');return;}
   }
+  if(closingGateway){res.writeHead(503).end('Instance stopping');return;}
   const identityKey=JSON.stringify(identity),sessionId=req.headers['mcp-session-id'];
   for(const [id,session] of sessions)if(!session.active&&Date.now()-session.lastSeen>1800000){sessions.delete(id);void session.transport.close();void session.gateway.close();}
+  if(req.method==='POST'){
+    const version=req.headers['mcp-protocol-version'];
+    const classification=classifyInboundRequest({
+      httpMethod:'POST',body:parsedBody,
+      ...(version!==undefined?{protocolVersionHeader:String(version)}:{})
+    });
+    if(classification.kind!=='legacy'){
+      const pinned=snapshot!,release=pinned.retain();
+      try{
+        const options=bridgeOptions(pinned,request,oauth?.scope);
+        await modernExchange.run({pinned,options},()=>handleModernRequest(req as NodeIncomingMessageLike,res,parsedBody));
+      }finally{release();}
+      return;
+    }
+  }
   if(sessionId){
     const session=typeof sessionId==='string'?sessions.get(sessionId):undefined;
     if(!session||session.identity!==identityKey){res.writeHead(404).end('MCP_SESSION_NOT_FOUND: reconnect and initialize.');return;}
@@ -419,11 +457,7 @@ http=createServer(async(req,res)=>{
     onsessioninitialized:(id:string)=>{registered=id;sessions.set(id,{transport,gateway,identity:identityKey,lastSeen:Date.now(),active:0});}
   }:{})});
   const pinned=snapshot!,release=pinned.retain();
-  const gateway=createDesktopCommanderBridge(pinned.router,audit,{
-    getSnapshot:()=>{const selected=snapshot!;return {upstream:selected.router,router:selected.router,middleware:selected.middleware,release:selected.retain()};},
-    ...(pinned.middleware?{programmableMiddleware:pinned.middleware}:{}),upstreamTrace:callLog!.stage,observer:callLog!.observer,request,...(oauth?{oauthScope:oauth.scope}:{}),workspacePolicy,upstreamRouter:pinned.router,
-    ...(activity?{verification}:{}),desktopReady:()=>upstream.ready,nativePassthrough:nativeAccessMode==='native',denyRules,globalReadOnly,permissionMode:globalPermissions?'global':'workspace',...(gitWorkflow?{gitWorkflow}:{})
-  });
+  const gateway=createDesktopCommanderBridge(pinned.router,audit,bridgeOptions(pinned,request,oauth?.scope));
   bridges.add(gateway);
   transport.onclose=()=>{if(registered){sessions.delete(registered);for(const service of configured!.upstreams)void service.releaseSession(registered);}bridges.delete(gateway);release();};
   if(!initialize)res.on('close',()=>{bridges.delete(gateway);void transport.close();void gateway.close();release();});
