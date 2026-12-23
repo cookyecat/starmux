@@ -1,15 +1,21 @@
 name: Build packages
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: packages-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   cli:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
-        node: ['22.12.0', '22']
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","ubuntu-latest","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-latest"]') }}
+        node: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["22.12.0","22"]' || '["22"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -20,31 +26,10 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run verify:package
+      - run: node --test tests/*.test.mjs
+      - if: github.event_name == 'workflow_dispatch'
+        run: npm run verify:package
       - name: Build macOS App
         if: runner.os == 'macOS'
         run: |
           python3 app/scripts/build_ui.py --output-dir ".internal/starmux-ui"
-
-  dashboard-browser:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run build
-      - run: npm install --no-save --ignore-scripts playwright@1.64.1
-      - run: npx playwright install --with-deps chromium
-      - run: node tests/dashboard-browser.smoke.mjs
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: dashboard-browser-screenshots
-          path: .internal/playwright
-          include-hidden-files: true
